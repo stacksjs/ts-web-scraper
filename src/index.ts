@@ -37,9 +37,10 @@ export type {
   ScrapedData,
 } from './client-side-scraper'
 
-// Browser-based scraping (headless Chrome via CDP)
+// Browser-based scraping & interactive automation (Chrome/Chromium/Dia via CDP)
 export {
   Browser,
+  connectBrowser,
   createBrowser,
   scrapeBrowser,
 } from './browser'
@@ -47,7 +48,15 @@ export {
 export type {
   BrowserOptions,
   BrowserScrapeResult,
+  CDPTarget,
+  ClickOptions,
+  DownloadResult,
+  ElementLocator,
+  ElementLocatorObject,
+  FillOptions,
   PageOptions,
+  ScreenshotOptions,
+  WaitForAuthOptions,
 } from './browser'
 
 export * from './config'

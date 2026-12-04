@@ -1,28 +1,39 @@
 /**
- * Browser-based Scraper using Chrome DevTools Protocol
+ * Browser-based Scraper & Interactive Automation using Chrome DevTools Protocol
  *
- * Zero-dependency headless browser automation using only Bun native APIs.
- * Communicates directly with Chrome/Chromium via CDP over WebSocket.
+ * Zero-dependency browser automation using only Bun native APIs.
+ * Communicates directly with Chrome/Chromium/Dia/Arc/Brave/Edge via CDP over WebSocket.
  */
 
 import type { Document } from './web-scraper'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
 import { parseHTML } from './web-scraper'
 
 export interface BrowserOptions {
-  /** Path to Chrome/Chromium executable */
+  /** Path to Chrome/Chromium/Dia executable */
   executablePath?: string
-  /** Run in headless mode */
+  /** Run in headless mode (default: true; ignored when connecting via cdpUrl) */
   headless?: boolean
-  /** Additional Chrome arguments */
+  /** Additional browser CLI arguments */
   args?: string[]
   /** Default timeout in milliseconds */
   timeout?: number
-  /** User agent string */
+  /** Custom User-Agent override (omitted by default when reusing a user profile or cdpUrl) */
   userAgent?: string
   /** Viewport width */
   viewportWidth?: number
   /** Viewport height */
   viewportHeight?: number
+  /** Persistent Chrome profile directory (--user-data-dir) to preserve user sessions */
+  userDataDir?: string
+  /** Connect to an already-running Chrome/Dia CDP endpoint (http://127.0.0.1:9222 or ws://...) */
+  cdpUrl?: string
+  /** When connecting via cdpUrl, prefer an existing page target whose URL includes this substring */
+  targetUrlIncludes?: string
+  /** Directory where browser downloads (including blob: downloads) are saved automatically */
+  downloadDir?: string
 }
 
 export interface PageOptions {
@@ -47,51 +58,313 @@ export interface BrowserScrapeResult<T = any> {
   error?: string
 }
 
+export interface ElementLocatorObject {
+  /** CSS selector */
+  selector?: string
+  /** Visible text / aria-label / value to match */
+  text?: string
+  /** Require exact normalized text match (default: false -> case-insensitive substring) */
+  exact?: boolean
+  /** Explicit or implicit ARIA role (button, link, textbox, checkbox, radio, combobox, option, tab, menuitem) */
+  role?: string
+  /** Match form control associated with this label or aria-label */
+  label?: string
+  /** Match input/textarea placeholder */
+  placeholder?: string
+  /** Zero-based match index when multiple elements match */
+  index?: number
+  /** Only match visible elements (default: true) */
+  visible?: boolean
+}
+
+export type ElementLocator = string | ElementLocatorObject
+
+export interface ClickOptions {
+  timeout?: number
+  button?: 'left' | 'right' | 'middle'
+  clickCount?: number
+}
+
+export interface FillOptions {
+  timeout?: number
+  clear?: boolean
+}
+
+export interface DownloadResult {
+  filename: string
+  path: string
+  guid?: string
+  size: number
+}
+
+export interface ScreenshotOptions {
+  fullPage?: boolean
+  format?: 'png' | 'jpeg'
+  quality?: number
+}
+
+export interface WaitForAuthOptions {
+  /** Optional URL to navigate to before checking authentication */
+  url?: string
+  /** Return true once the user's session is authenticated */
+  isAuthenticated: () => Promise<boolean>
+  /** Maximum wait time for user sign-in (default: 5 minutes) */
+  timeout?: number
+  /** Poll interval in milliseconds (default: 1500) */
+  pollMs?: number
+  /** Invoked once if the user needs to sign in manually in the browser window */
+  onAuthRequired?: (currentUrl: string) => void | Promise<void>
+}
+
+export interface CDPTarget {
+  id: string
+  type: string
+  title: string
+  url: string
+  webSocketDebuggerUrl?: string
+}
+
 interface CDPMessage {
-  id: number
+  id?: number
   method?: string
   params?: Record<string, any>
   result?: any
   error?: { code: number, message: string }
 }
 
+interface ResolvedElementBox {
+  found: boolean
+  x: number
+  y: number
+  width: number
+  height: number
+  tagName: string
+  type: string
+  disabled: boolean
+  checked: boolean
+  value: string
+  text: string
+  role: string
+}
+
+const KEY_DEFINITIONS: Record<string, { key: string, code: string, keyCode: number, text?: string }> = {
+  Enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
+  Tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  Delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+  Space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
+}
+
+function normalizeLocator(locator: ElementLocator): ElementLocatorObject {
+  return typeof locator === 'string' ? { selector: locator } : locator
+}
+
 /**
- * Lightweight browser controller using Chrome DevTools Protocol
+ * Build a self-contained page expression that locates an element (including
+ * across open Shadow DOM trees), scrolls it into view, and returns its layout box.
+ */
+function buildFindElementExpression(locator: ElementLocator, scrollIntoView = true): string {
+  const spec = JSON.stringify(normalizeLocator(locator))
+  return `(() => {
+    const spec = ${spec};
+    const requireVisible = spec.visible !== false;
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const normLower = (s) => norm(s).toLowerCase();
+
+    const roleSelectorMap = {
+      button: 'button, [role="button"], input[type="submit"], input[type="button"]',
+      link: 'a[href], [role="link"]',
+      textbox: 'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, [role="textbox"], [contenteditable="true"]',
+      checkbox: 'input[type="checkbox"], [role="checkbox"], [role="switch"]',
+      radio: 'input[type="radio"], [role="radio"]',
+      combobox: 'select, [role="combobox"], [aria-haspopup="listbox"]',
+      option: 'option, [role="option"], [role="menuitem"], [role="menuitemradio"]',
+      menuitem: '[role="menuitem"], [role="menuitemradio"], [role="option"]',
+      tab: '[role="tab"]',
+      dialog: 'dialog, [role="dialog"], [role="alertdialog"]',
+    };
+
+    const collectRoots = (root, out = []) => {
+      out.push(root);
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let node = walker.nextNode();
+      while (node) {
+        if (node.shadowRoot) collectRoots(node.shadowRoot, out);
+        node = walker.nextNode();
+      }
+      return out;
+    };
+
+    const queryAllDeep = (selector) => {
+      const results = [];
+      const seen = new Set();
+      for (const root of collectRoots(document)) {
+        try {
+          for (const el of root.querySelectorAll(selector)) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              results.push(el);
+            }
+          }
+        } catch {}
+      }
+      return results;
+    };
+
+    const isVisible = (el) => {
+      if (!el || !el.isConnected) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number.parseFloat(style.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const labelTextFor = (el) => {
+      const parts = [];
+      const aria = el.getAttribute('aria-label');
+      if (aria) parts.push(aria);
+      const labelledBy = el.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        for (const id of labelledBy.split(/\\s+/)) {
+          const ref = document.getElementById(id);
+          if (ref) parts.push(ref.textContent || '');
+        }
+      }
+      if (el.id) {
+        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl) parts.push(lbl.textContent || '');
+      }
+      const parentLabel = el.closest('label');
+      if (parentLabel) parts.push(parentLabel.textContent || '');
+      return norm(parts.join(' '));
+    };
+
+    const matchesText = (candidate, wanted, exact) => {
+      const a = normLower(candidate);
+      const b = normLower(wanted);
+      if (!b) return true;
+      return exact ? a === b : a.includes(b);
+    };
+
+    const baseSelector = spec.selector
+      || (spec.role && roleSelectorMap[spec.role.toLowerCase()])
+      || (spec.role ? '[role="' + spec.role + '"]' : null)
+      || (spec.label || spec.placeholder ? 'input, textarea, select, [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"], button, [role="button"]' : '*');
+
+    let candidates = queryAllDeep(baseSelector);
+
+    if (spec.selector && spec.role) {
+      const roleSel = roleSelectorMap[spec.role.toLowerCase()] || '[role="' + spec.role + '"]';
+      candidates = candidates.filter((el) => el.matches(roleSel));
+    }
+
+    if (requireVisible) {
+      candidates = candidates.filter((el) => isVisible(el));
+    }
+
+    if (spec.label) {
+      candidates = candidates.filter((el) => matchesText(labelTextFor(el), spec.label, Boolean(spec.exact)));
+    }
+
+    if (spec.placeholder) {
+      candidates = candidates.filter((el) => matchesText(el.getAttribute('placeholder') || '', spec.placeholder, Boolean(spec.exact)));
+    }
+
+    if (spec.text) {
+      const matched = candidates.filter((el) => {
+        const text = norm(el.innerText || el.textContent || '');
+        const aria = norm(el.getAttribute('aria-label') || '');
+        const val = typeof el.value === 'string' ? norm(el.value) : '';
+        return matchesText(text, spec.text, Boolean(spec.exact))
+          || matchesText(aria, spec.text, Boolean(spec.exact))
+          || matchesText(val, spec.text, Boolean(spec.exact));
+      });
+      // Prefer the deepest/most specific element when matching by generic '*' + text
+      candidates = matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+    }
+
+    const idx = spec.index ?? 0;
+    const el = candidates[idx];
+    if (!el) {
+      return { found: false, x: 0, y: 0, width: 0, height: 0, tagName: '', type: '', disabled: false, checked: false, value: '', text: '', role: '' };
+    }
+
+    ${scrollIntoView ? `try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch { try { el.scrollIntoView(true); } catch {} }` : ''}
+    const rect = el.getBoundingClientRect();
+    const checked = Boolean(el.checked) || el.getAttribute('aria-checked') === 'true';
+    const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+    window.__tsWebScraperLastElement = el;
+    return {
+      found: true,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height,
+      tagName: el.tagName || '',
+      type: (el.getAttribute('type') || '').toLowerCase(),
+      disabled,
+      checked,
+      value: typeof el.value === 'string' ? el.value : '',
+      text: norm(el.innerText || el.textContent || ''),
+      role: (el.getAttribute('role') || '').toLowerCase(),
+    };
+  })()`
+}
+
+/**
+ * Lightweight interactive browser controller using Chrome DevTools Protocol
  */
 export class Browser {
   private process: ReturnType<typeof Bun.spawn> | null = null
   private ws: WebSocket | null = null
   private messageId = 0
   private pendingMessages = new Map<number, { resolve: (value: any) => void, reject: (error: Error) => void }>()
-  private options: Required<BrowserOptions>
+  private eventListeners = new Map<string, Set<(params: any) => void>>()
+  private options: BrowserOptions & {
+    headless: boolean
+    args: string[]
+    timeout: number
+    viewportWidth: number
+    viewportHeight: number
+  }
+
   private debuggerUrl: string | null = null
+  private httpBase: string | null = null
+  private attached = false
+  private downloadDir: string | null = null
+  private ephemeralProfileDir: string | null = null
 
   constructor(options: BrowserOptions = {}) {
     this.options = {
-      executablePath: options.executablePath || this.findChrome(),
+      ...options,
       headless: options.headless ?? true,
       args: options.args || [],
       timeout: options.timeout ?? 30000,
-      userAgent: options.userAgent || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      viewportWidth: options.viewportWidth ?? 1920,
-      viewportHeight: options.viewportHeight ?? 1080,
+      viewportWidth: options.viewportWidth ?? 1440,
+      viewportHeight: options.viewportHeight ?? 900,
+    }
+    if (options.downloadDir) {
+      this.downloadDir = resolve(options.downloadDir)
     }
   }
 
   /**
-   * Find Chrome/Chromium executable path
+   * Find Chrome/Chromium/Dia/Arc/Brave/Edge executable path
    */
   private findChrome(): string {
     const paths = [
-      // macOS Chrome/Chromium
+      // macOS Chrome/Chromium & Chromium-based browsers
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Dia.app/Contents/MacOS/Dia',
       '/Applications/Chromium.app/Contents/MacOS/Chromium',
       '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-      // macOS Arc (Chromium-based)
       '/Applications/Arc.app/Contents/MacOS/Arc',
-      // macOS Brave (Chromium-based)
       '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-      // macOS Edge (Chromium-based)
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
       // Linux
       '/usr/bin/google-chrome',
@@ -105,12 +378,11 @@ export class Browser {
       'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
     ]
 
-    for (const path of paths) {
+    for (const candidate of paths) {
       try {
-        // Use Bun.spawnSync to check if file exists and is executable
-        const result = Bun.spawnSync(['test', '-x', path])
+        const result = Bun.spawnSync(['test', '-x', candidate])
         if (result.exitCode === 0) {
-          return path
+          return candidate
         }
       }
       catch {
@@ -118,76 +390,93 @@ export class Browser {
       }
     }
 
-    // Try 'which' command on Unix-like systems
-    try {
-      const result = Bun.spawnSync(['which', 'google-chrome'])
-      if (result.exitCode === 0) {
-        return result.stdout.toString().trim()
+    for (const bin of ['google-chrome', 'chromium', 'chromium-browser']) {
+      try {
+        const result = Bun.spawnSync(['which', bin])
+        if (result.exitCode === 0) {
+          const found = result.stdout.toString().trim()
+          if (found) return found
+        }
       }
-    }
-    catch {
-      // Ignore
-    }
-
-    try {
-      const result = Bun.spawnSync(['which', 'chromium'])
-      if (result.exitCode === 0) {
-        return result.stdout.toString().trim()
+      catch {
+        // Ignore
       }
-    }
-    catch {
-      // Ignore
     }
 
     throw new Error('Chrome/Chromium not found. Please install Chrome or specify executablePath.')
   }
 
   /**
-   * Launch browser and connect via CDP
+   * Launch a browser (or attach to an existing CDP endpoint if cdpUrl is set)
    */
   async launch(): Promise<void> {
+    if (this.options.cdpUrl) {
+      await this.attach(this.options.cdpUrl)
+      return
+    }
+
+    const executablePath = this.options.executablePath || this.findChrome()
+    const isPersistentHeaded = Boolean(this.options.userDataDir && !this.options.headless)
+
+    // Chrome 136+ and Dia require a non-default --user-data-dir to enable
+    // --remote-debugging-port and to avoid handing off to an already-open browser.
+    let profileDir: string
+    if (this.options.userDataDir) {
+      profileDir = resolve(this.options.userDataDir)
+      mkdirSync(profileDir, { recursive: true })
+    }
+    else {
+      profileDir = mkdtempSync(join(tmpdir(), 'ts-web-scraper-profile-'))
+      this.ephemeralProfileDir = profileDir
+    }
+
     const args = [
       this.options.headless ? '--headless=new' : '',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--disable-setuid-sandbox',
-      '--no-sandbox',
-      '--remote-debugging-port=0', // Random port
+      `--user-data-dir=${profileDir}`,
+      '--remote-debugging-port=0',
       `--window-size=${this.options.viewportWidth},${this.options.viewportHeight}`,
-      '--disable-background-networking',
-      '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-breakpad',
-      '--disable-component-extensions-with-background-pages',
-      '--disable-component-update',
-      '--disable-default-apps',
-      '--disable-extensions',
-      '--disable-features=TranslateUI',
-      '--disable-hang-monitor',
-      '--disable-ipc-flooding-protection',
+      '--no-first-run',
+      '--no-default-browser-check',
       '--disable-popup-blocking',
       '--disable-prompt-on-repost',
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding',
-      '--disable-sync',
-      '--enable-features=NetworkService,NetworkServiceInProcess',
-      '--force-color-profile=srgb',
-      '--metrics-recording-only',
-      '--no-first-run',
-      '--password-store=basic',
-      '--use-mock-keychain',
-      '--export-tagged-pdf',
-      '--hide-scrollbars',
-      '--mute-audio',
+      '--disable-hang-monitor',
+      ...(this.options.headless
+        ? [
+            '--disable-gpu',
+            '--disable-dev-shm-usage',
+            '--disable-setuid-sandbox',
+            '--no-sandbox',
+            '--disable-background-networking',
+            '--disable-breakpad',
+            '--disable-component-extensions-with-background-pages',
+            '--disable-component-update',
+            '--disable-default-apps',
+            '--disable-extensions',
+            '--disable-features=TranslateUI',
+            '--disable-ipc-flooding-protection',
+            '--disable-sync',
+            '--force-color-profile=srgb',
+            '--metrics-recording-only',
+            '--password-store=basic',
+            '--use-mock-keychain',
+            '--export-tagged-pdf',
+            '--hide-scrollbars',
+            '--mute-audio',
+          ]
+        : isPersistentHeaded
+          ? []
+          : ['--disable-sync']),
       ...this.options.args,
     ].filter(Boolean)
 
-    // Launch Chrome
-    this.process = Bun.spawn([this.options.executablePath, ...args], {
+    this.process = Bun.spawn([executablePath, ...args], {
       stdout: 'pipe',
       stderr: 'pipe',
     })
 
-    // Wait for DevTools URL from stderr
     if (!this.process.stderr || typeof this.process.stderr === 'number') {
       throw new Error('Failed to capture browser stderr')
     }
@@ -202,8 +491,6 @@ export class Browser {
         break
 
       output += decoder.decode(value)
-
-      // Look for WebSocket debugger URL
       const match = output.match(/DevTools listening on (ws:\/\/[^\s]+)/)
       if (match) {
         this.debuggerUrl = match[1]
@@ -215,65 +502,135 @@ export class Browser {
 
     if (!this.debuggerUrl) {
       await this.close()
-      throw new Error('Failed to get Chrome DevTools URL')
+      throw new Error(`Failed to get Chrome DevTools URL${output ? `: ${output.slice(0, 400)}` : ''}`)
     }
 
-    // Get the page target.
-    //
-    // The JSON endpoints live at the origin, so the base has to be built
-    // from the host rather than by rewriting a path segment. Chrome's
-    // debugger URL is `ws://host:port/devtools/browser/<uuid>`, and
-    // substituting `/devtools/browser/` for `/json/list` leaves the uuid
-    // stranded on the end — `/json/list<uuid>` — which 404s with an HTML
-    // body and surfaces as "Failed to parse JSON" a long way from the
-    // cause. Launching a browser never worked.
     const { host } = new URL(this.debuggerUrl.replace(/^ws:/, 'http:'))
-    const httpBase = `http://${host}`
+    this.httpBase = `http://${host}`
 
-    // Wait a moment for targets to be available
-    await new Promise(r => setTimeout(r, 500))
+    await new Promise(r => setTimeout(r, 300))
+    await this.selectInitialPageTarget()
+    await this.connect()
+    await this.configureSession()
+  }
 
-    const response = await fetch(`${httpBase}/json/list`)
-    const targets = await response.json() as Array<{ type: string, webSocketDebuggerUrl: string }>
+  /**
+   * Attach to an already-running Chromium/Chrome/Dia CDP debugging endpoint
+   * without launching or shutting down the user's browser process.
+   */
+  async attach(cdpUrl: string): Promise<void> {
+    this.attached = true
+    if (cdpUrl.startsWith('ws://') || cdpUrl.startsWith('wss://')) {
+      const parsed = new URL(cdpUrl.replace(/^ws/, 'http'))
+      this.httpBase = `${parsed.protocol}//${parsed.host}`
+      if (cdpUrl.includes('/devtools/page/')) {
+        this.debuggerUrl = cdpUrl
+      }
+      else {
+        await this.selectInitialPageTarget()
+      }
+    }
+    else {
+      const normalized = cdpUrl.replace(/\/+$/, '')
+      this.httpBase = normalized
+      await this.selectInitialPageTarget()
+    }
 
-    const pageTarget = targets.find(t => t.type === 'page')
-    if (!pageTarget) {
+    await this.connect()
+    await this.configureSession()
+  }
+
+  private async selectInitialPageTarget(): Promise<void> {
+    if (!this.httpBase) throw new Error('No CDP HTTP endpoint available')
+    const targets = await this.listTargets()
+    const pages = targets.filter(t => t.type === 'page' && t.webSocketDebuggerUrl)
+    const preferred = this.options.targetUrlIncludes
+      ? pages.find(t => t.url.includes(this.options.targetUrlIncludes!))
+      : undefined
+    const pageTarget = preferred ?? pages[0]
+    if (!pageTarget?.webSocketDebuggerUrl) {
       // `/json/new` requires PUT; Chrome has rejected GET on it since 111.
-      const newPageResponse = await fetch(`${httpBase}/json/new`, { method: 'PUT' })
+      const newPageResponse = await fetch(`${this.httpBase}/json/new`, { method: 'PUT' })
       const newPage = await newPageResponse.json() as { webSocketDebuggerUrl: string }
       this.debuggerUrl = newPage.webSocketDebuggerUrl
     }
     else {
       this.debuggerUrl = pageTarget.webSocketDebuggerUrl
     }
+  }
 
-    // Connect WebSocket
-    await this.connect()
-
-    // Set user agent
-    await this.send('Network.setUserAgentOverride', {
-      userAgent: this.options.userAgent,
-    })
-
-    // Enable necessary domains
+  private async configureSession(): Promise<void> {
     await this.send('Page.enable')
     await this.send('Network.enable')
     await this.send('Runtime.enable')
 
-    // Set viewport
-    await this.send('Emulation.setDeviceMetricsOverride', {
-      width: this.options.viewportWidth,
-      height: this.options.viewportHeight,
-      deviceScaleFactor: 1,
-      mobile: false,
-    })
+    if (this.options.userAgent) {
+      await this.send('Network.setUserAgentOverride', {
+        userAgent: this.options.userAgent,
+      })
+    }
+    else if (this.options.headless && !this.attached && !this.options.userDataDir) {
+      await this.send('Network.setUserAgentOverride', {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      })
+    }
+
+    if (!this.attached && this.options.headless) {
+      await this.send('Emulation.setDeviceMetricsOverride', {
+        width: this.options.viewportWidth,
+        height: this.options.viewportHeight,
+        deviceScaleFactor: 1,
+        mobile: false,
+      })
+    }
+
+    if (this.downloadDir) {
+      await this.setDownloadDirectory(this.downloadDir)
+    }
+  }
+
+  /**
+   * List open CDP targets (tabs, service workers, etc.)
+   */
+  async listTargets(): Promise<CDPTarget[]> {
+    if (!this.httpBase) throw new Error('Browser is not connected to a CDP HTTP endpoint')
+    const response = await fetch(`${this.httpBase}/json/list`)
+    if (!response.ok) throw new Error(`Failed to list CDP targets (${response.status})`)
+    return await response.json() as CDPTarget[]
+  }
+
+  /**
+   * Open a new tab and switch this Browser instance to control it
+   */
+  async newTab(url = 'about:blank'): Promise<CDPTarget> {
+    if (!this.httpBase) throw new Error('Browser is not connected to a CDP HTTP endpoint')
+    const targetUrl = `${this.httpBase}/json/new?${encodeURIComponent(url)}`
+    const response = await fetch(targetUrl, { method: 'PUT' })
+    if (!response.ok) throw new Error(`Failed to open new tab (${response.status})`)
+    const target = await response.json() as CDPTarget
+    await this.switchToTarget(target)
+    return target
+  }
+
+  /**
+   * Switch this Browser controller to an existing CDP page target
+   */
+  async switchToTarget(target: Pick<CDPTarget, 'webSocketDebuggerUrl'>): Promise<void> {
+    if (!target.webSocketDebuggerUrl) throw new Error('Target has no webSocketDebuggerUrl')
+    if (this.ws) {
+      this.ws.close()
+      this.ws = null
+    }
+    this.debuggerUrl = target.webSocketDebuggerUrl
+    await this.connect()
+    await this.configureSession()
   }
 
   /**
    * Connect to CDP WebSocket
    */
   private async connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, reject) => {
       if (!this.debuggerUrl) {
         reject(new Error('No debugger URL'))
         return
@@ -281,7 +638,7 @@ export class Browser {
 
       this.ws = new WebSocket(this.debuggerUrl)
 
-      this.ws.onopen = () => resolve()
+      this.ws.onopen = () => resolvePromise()
       this.ws.onerror = (e) => reject(new Error(`WebSocket error: ${e}`))
       this.ws.onclose = () => {
         this.ws = null
@@ -302,12 +659,74 @@ export class Browser {
               }
             }
           }
+          else if (message.method) {
+            const handlers = this.eventListeners.get(message.method)
+            if (handlers) {
+              for (const handler of handlers) {
+                try { handler(message.params ?? {}) } catch {}
+              }
+            }
+            const wildcard = this.eventListeners.get('*')
+            if (wildcard) {
+              for (const handler of wildcard) {
+                try { handler({ method: message.method, params: message.params ?? {} }) } catch {}
+              }
+            }
+          }
         }
         catch {
           // Ignore parse errors
         }
       }
     })
+  }
+
+  /**
+   * Subscribe to a CDP protocol event (e.g. 'Page.loadEventFired', 'Browser.downloadProgress')
+   */
+  on(method: string, handler: (params: any) => void): () => void {
+    let set = this.eventListeners.get(method)
+    if (!set) {
+      set = new Set()
+      this.eventListeners.set(method, set)
+    }
+    set.add(handler)
+    return () => this.off(method, handler)
+  }
+
+  off(method: string, handler: (params: any) => void): void {
+    this.eventListeners.get(method)?.delete(handler)
+  }
+
+  once(method: string, handler: (params: any) => void): () => void {
+    const wrapped = (params: any) => {
+      this.off(method, wrapped)
+      handler(params)
+    }
+    return this.on(method, wrapped)
+  }
+
+  waitForEvent<T = any>(method: string, predicate?: (params: T) => boolean, timeout = this.options.timeout): Promise<T> {
+    return new Promise<T>((resolvePromise, reject) => {
+      const timer = setTimeout(() => {
+        unsubscribe()
+        reject(new Error(`Timed out waiting for CDP event: ${method}`))
+      }, timeout)
+      const unsubscribe = this.on(method, (params: T) => {
+        if (!predicate || predicate(params)) {
+          clearTimeout(timer)
+          unsubscribe()
+          resolvePromise(params)
+        }
+      })
+    })
+  }
+
+  /**
+   * Send a raw CDP command
+   */
+  async sendCommand<T = any>(method: string, params: Record<string, any> = {}): Promise<T> {
+    return await this.send(method, params) as T
   }
 
   /**
@@ -320,7 +739,7 @@ export class Browser {
 
     const id = ++this.messageId
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, reject) => {
       const timeout = setTimeout(() => {
         this.pendingMessages.delete(id)
         reject(new Error(`CDP command timed out: ${method}`))
@@ -329,7 +748,7 @@ export class Browser {
       this.pendingMessages.set(id, {
         resolve: (value) => {
           clearTimeout(timeout)
-          resolve(value)
+          resolvePromise(value)
         },
         reject: (error) => {
           clearTimeout(timeout)
@@ -348,54 +767,27 @@ export class Browser {
     const timeout = options.timeout ?? this.options.timeout
     const waitUntil = options.waitUntil ?? 'load'
 
-    // Navigate
-    const loadPromise = new Promise<void>((resolve) => {
-      const checkLoad = async () => {
-        // Wait for the appropriate event
-        if (waitUntil === 'domcontentloaded' || waitUntil === 'load') {
-          // Just wait a bit for initial load
-          await new Promise(r => setTimeout(r, 1000))
-          resolve()
-        }
-        else if (waitUntil === 'networkidle0' || waitUntil === 'networkidle2') {
-          // Wait for network to be mostly idle
-          await new Promise(r => setTimeout(r, 2000))
-          resolve()
-        }
-        else {
-          await new Promise(r => setTimeout(r, 1000))
-          resolve()
-        }
-      }
-      checkLoad()
-    })
+    const eventName = waitUntil === 'domcontentloaded' ? 'Page.domContentEventFired' : 'Page.loadEventFired'
+    const eventWait = this.waitForEvent(eventName, undefined, Math.min(timeout, 15000)).catch(() => undefined)
 
     await this.send('Page.navigate', { url })
-
-    // Wait for page load
     await Promise.race([
-      loadPromise,
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Navigation timeout')), timeout),
-      ),
+      eventWait,
+      new Promise(r => setTimeout(r, waitUntil === 'networkidle0' || waitUntil === 'networkidle2' ? 2000 : 1200)),
     ])
 
-    // Optional: wait for selector
+    if (waitUntil === 'networkidle0' || waitUntil === 'networkidle2' || options.waitForNetworkIdle) {
+      await new Promise(r => setTimeout(r, 1200))
+    }
+
     if (options.waitForSelector) {
       await this.waitForSelector(options.waitForSelector, timeout)
     }
 
-    // Optional: additional delay
     if (options.delay) {
       await new Promise(r => setTimeout(r, options.delay))
     }
 
-    // Wait for network idle if requested
-    if (options.waitForNetworkIdle) {
-      await new Promise(r => setTimeout(r, 2000))
-    }
-
-    // Get page content
     const result = await this.send('Runtime.evaluate', {
       expression: 'document.documentElement.outerHTML',
       returnByValue: true,
@@ -405,27 +797,404 @@ export class Browser {
   }
 
   /**
-   * Wait for a selector to appear
+   * Get the current page URL
    */
-  async waitForSelector(selector: string, timeout: number = 30000): Promise<void> {
+  async url(): Promise<string> {
+    return await this.evaluate<string>('window.location.href')
+  }
+
+  /**
+   * Get the current page title
+   */
+  async title(): Promise<string> {
+    return await this.evaluate<string>('document.title')
+  }
+
+  /**
+   * Get visible text of the page or a specific element
+   */
+  async text(selector?: string): Promise<string> {
+    if (!selector) {
+      return await this.evaluate<string>('document.body ? document.body.innerText : ""')
+    }
+    const box = await this.evaluate<ResolvedElementBox>(buildFindElementExpression(selector, false))
+    return box.found ? box.text : ''
+  }
+
+  /**
+   * Check whether a locator currently matches a visible element
+   */
+  async isVisible(locator: ElementLocator): Promise<boolean> {
+    const box = await this.evaluate<ResolvedElementBox>(buildFindElementExpression(locator, false))
+    return box.found
+  }
+
+  /**
+   * Wait for a selector or structured locator to appear
+   */
+  async waitForSelector(locator: ElementLocator, timeout: number = this.options.timeout): Promise<void> {
     const startTime = Date.now()
-    // eslint-disable-next-line quotes
-    const escapedSelector = selector.replace(/'/g, "\\'")
+    const expr = buildFindElementExpression(locator, false)
 
     while (Date.now() - startTime < timeout) {
-      const result = await this.send('Runtime.evaluate', {
-        expression: `document.querySelector('${escapedSelector}') !== null`,
-        returnByValue: true,
-      })
-
-      if (result.result.value === true) {
+      const box = await this.evaluate<ResolvedElementBox>(expr).catch(() => null)
+      if (box?.found) {
         return
       }
-
-      await new Promise(r => setTimeout(r, 100))
+      await new Promise(r => setTimeout(r, 120))
     }
 
-    throw new Error(`Timeout waiting for selector: ${selector}`)
+    throw new Error(`Timeout waiting for element: ${typeof locator === 'string' ? locator : JSON.stringify(locator)}`)
+  }
+
+  /**
+   * Wait for visible text (or RegExp) to appear on the page
+   */
+  async waitForText(text: string | RegExp, options: { timeout?: number, selector?: string } = {}): Promise<void> {
+    const timeout = options.timeout ?? this.options.timeout
+    const startTime = Date.now()
+
+    while (Date.now() - startTime < timeout) {
+      const content = await this.text(options.selector).catch(() => '')
+      const matched = typeof text === 'string'
+        ? content.toLowerCase().includes(text.toLowerCase())
+        : text.test(content)
+      if (matched) return
+      await new Promise(r => setTimeout(r, 150))
+    }
+
+    throw new Error(`Timeout waiting for text: ${String(text)}`)
+  }
+
+  /**
+   * Wait until window.location.href matches a substring or RegExp
+   */
+  async waitForUrl(pattern: string | RegExp, options: { timeout?: number } = {}): Promise<string> {
+    const timeout = options.timeout ?? this.options.timeout
+    const startTime = Date.now()
+
+    while (Date.now() - startTime < timeout) {
+      const current = await this.url().catch(() => '')
+      const matched = typeof pattern === 'string' ? current.includes(pattern) : pattern.test(current)
+      if (matched) return current
+      await new Promise(r => setTimeout(r, 150))
+    }
+
+    throw new Error(`Timeout waiting for URL matching: ${String(pattern)}`)
+  }
+
+  /**
+   * Poll a page JS expression until it evaluates to a truthy value
+   */
+  async waitForFunction<T = any>(expression: string, options: { timeout?: number, pollMs?: number } = {}): Promise<T> {
+    const timeout = options.timeout ?? this.options.timeout
+    const pollMs = options.pollMs ?? 150
+    const startTime = Date.now()
+
+    while (Date.now() - startTime < timeout) {
+      const value = await this.evaluate<T>(expression).catch(() => undefined)
+      if (value) return value
+      await new Promise(r => setTimeout(r, pollMs))
+    }
+
+    throw new Error(`Timeout waiting for function: ${expression.slice(0, 120)}`)
+  }
+
+  private async resolveElementBox(locator: ElementLocator, timeout = this.options.timeout): Promise<ResolvedElementBox> {
+    const startTime = Date.now()
+    const expr = buildFindElementExpression(locator, true)
+
+    while (Date.now() - startTime < timeout) {
+      const box = await this.evaluate<ResolvedElementBox>(expr).catch(() => null)
+      if (box?.found) {
+        return box
+      }
+      await new Promise(r => setTimeout(r, 120))
+    }
+
+    throw new Error(`Element not found within ${timeout}ms: ${typeof locator === 'string' ? locator : JSON.stringify(locator)}`)
+  }
+
+  /**
+   * Click an element using real CDP mouse input events
+   */
+  async click(locator: ElementLocator, options: ClickOptions = {}): Promise<void> {
+    const box = await this.resolveElementBox(locator, options.timeout ?? this.options.timeout)
+    const button = options.button ?? 'left'
+    const clickCount = options.clickCount ?? 1
+
+    await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, button })
+    for (let i = 1; i <= clickCount; i++) {
+      await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button, clickCount: i })
+      await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button, clickCount: i })
+    }
+  }
+
+  /**
+   * Focus and fill an input, textarea, or contenteditable field (React/Angular-safe)
+   */
+  async fill(locator: ElementLocator, value: string, options: FillOptions = {}): Promise<void> {
+    await this.click(locator, { timeout: options.timeout })
+    const shouldClear = options.clear !== false
+
+    if (shouldClear) {
+      await this.evaluate(`(() => {
+        const el = window.__tsWebScraperLastElement;
+        if (!el) return;
+        el.focus();
+        if (el.isContentEditable) {
+          el.textContent = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return;
+        }
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, '');
+        else el.value = '';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+    }
+
+    if (value.length > 0) {
+      await this.send('Input.insertText', { text: value })
+      await this.evaluate(`(() => {
+        const el = window.__tsWebScraperLastElement;
+        if (!el) return;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+    }
+  }
+
+  /**
+   * Type text into the currently focused element
+   */
+  async type(text: string, options: { delayMs?: number } = {}): Promise<void> {
+    if (!options.delayMs) {
+      await this.send('Input.insertText', { text })
+      return
+    }
+    for (const ch of text) {
+      await this.send('Input.insertText', { text: ch })
+      await new Promise(r => setTimeout(r, options.delayMs))
+    }
+  }
+
+  /**
+   * Press a named keyboard key (Enter, Tab, Escape, Backspace, ArrowDown, etc.)
+   */
+  async press(key: string): Promise<void> {
+    const def = KEY_DEFINITIONS[key] ?? { key, code: key, keyCode: key.length === 1 ? key.charCodeAt(0) : 0, text: key.length === 1 ? key : undefined }
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.keyCode,
+      nativeVirtualKeyCode: def.keyCode,
+      ...(def.text ? { text: def.text } : {}),
+    })
+    if (def.text) {
+      await this.send('Input.dispatchKeyEvent', {
+        type: 'char',
+        key: def.key,
+        code: def.code,
+        text: def.text,
+        unmodifiedText: def.text,
+      })
+    }
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.keyCode,
+      nativeVirtualKeyCode: def.keyCode,
+    })
+  }
+
+  /**
+   * Select an option in a native <select> or custom ARIA combobox/listbox
+   */
+  async select(locator: ElementLocator, valueOrLabel: string, options: { timeout?: number } = {}): Promise<void> {
+    const timeout = options.timeout ?? this.options.timeout
+    const box = await this.resolveElementBox(locator, timeout)
+
+    if (box.tagName.toUpperCase() === 'SELECT') {
+      const selected = await this.evaluate<boolean>(`(() => {
+        const el = window.__tsWebScraperLastElement;
+        if (!el || el.tagName !== 'SELECT') return false;
+        const wanted = ${JSON.stringify(valueOrLabel)}.trim().toLowerCase();
+        const opt = Array.from(el.options).find((o) =>
+          o.value.toLowerCase() === wanted
+          || (o.textContent || '').trim().toLowerCase() === wanted
+          || (o.textContent || '').trim().toLowerCase().includes(wanted)
+        );
+        if (!opt) return false;
+        el.value = opt.value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`)
+      if (!selected) {
+        throw new Error(`Option "${valueOrLabel}" not found in <select>`)
+      }
+      return
+    }
+
+    // Custom ARIA combobox / dropdown
+    await this.click(locator, { timeout })
+    await new Promise(r => setTimeout(r, 250))
+    await this.click({ role: 'option', text: valueOrLabel }, { timeout })
+  }
+
+  /**
+   * Set a checkbox or ARIA switch/checkbox to the requested checked state
+   */
+  async check(locator: ElementLocator, checked = true, options: { timeout?: number } = {}): Promise<void> {
+    const timeout = options.timeout ?? this.options.timeout
+    const box = await this.resolveElementBox(locator, timeout)
+    if (box.checked !== checked) {
+      await this.click(locator, { timeout })
+    }
+  }
+
+  /**
+   * Configure the browser download directory so file and blob: downloads save cleanly
+   */
+  async setDownloadDirectory(dir: string): Promise<string> {
+    const resolvedDir = resolve(dir)
+    mkdirSync(resolvedDir, { recursive: true })
+    this.downloadDir = resolvedDir
+    try {
+      await this.send('Browser.setDownloadBehavior', {
+        behavior: 'allowAndName',
+        downloadPath: resolvedDir,
+        eventsEnabled: true,
+      })
+    }
+    catch {
+      await this.send('Page.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: resolvedDir,
+      })
+    }
+    return resolvedDir
+  }
+
+  /**
+   * Trigger a browser action that downloads a file (including in-memory blob: downloads)
+   * and wait until the saved file appears cleanly on disk.
+   */
+  async waitForDownload(
+    trigger: () => Promise<void>,
+    options: { timeout?: number, dir?: string } = {},
+  ): Promise<DownloadResult> {
+    const dir = options.dir ? await this.setDownloadDirectory(options.dir) : (this.downloadDir ?? await this.setDownloadDirectory(join(process.cwd(), '.ts-web-scraper-downloads')))
+    const timeout = options.timeout ?? this.options.timeout
+    const before = new Set(existsSync(dir) ? readdirSync(dir) : [])
+
+    let suggestedFilename = ''
+    let activeGuid: string | undefined
+    let eventResolved: DownloadResult | null = null
+
+    const onBegin = (params: { guid?: string, suggestedFilename?: string }) => {
+      if (params.guid) activeGuid = params.guid
+      if (params.suggestedFilename) suggestedFilename = params.suggestedFilename
+    }
+    const onProgress = (params: { guid?: string, state?: string, filePath?: string }) => {
+      if (activeGuid && params.guid && params.guid !== activeGuid) return
+      if (params.state === 'completed') {
+        const candidatePath = params.filePath
+          || (suggestedFilename && existsSync(join(dir, suggestedFilename)) ? join(dir, suggestedFilename) : '')
+          || (activeGuid && existsSync(join(dir, activeGuid)) ? join(dir, activeGuid) : '')
+        if (candidatePath && existsSync(candidatePath)) {
+          eventResolved = {
+            filename: suggestedFilename || basename(candidatePath),
+            path: candidatePath,
+            guid: activeGuid,
+            size: statSync(candidatePath).size,
+          }
+        }
+      }
+    }
+
+    const unsubs = [
+      this.on('Browser.downloadWillBegin', onBegin),
+      this.on('Page.downloadWillBegin', onBegin),
+      this.on('Browser.downloadProgress', onProgress),
+      this.on('Page.downloadProgress', onProgress),
+    ]
+
+    try {
+      await trigger()
+      const startTime = Date.now()
+      while (Date.now() - startTime < timeout) {
+        if (eventResolved) return eventResolved
+        const current = existsSync(dir) ? readdirSync(dir) : []
+        const completedFile = current.find(name => !before.has(name) && !name.endsWith('.crdownload') && !name.endsWith('.tmp'))
+        if (completedFile) {
+          const fullPath = join(dir, completedFile)
+          const size = statSync(fullPath).size
+          if (size > 0) {
+            return {
+              filename: suggestedFilename || completedFile,
+              path: fullPath,
+              guid: activeGuid,
+              size,
+            }
+          }
+        }
+        await new Promise(r => setTimeout(r, 150))
+      }
+      throw new Error(`Timed out waiting for browser download in ${dir}`)
+    }
+    finally {
+      for (const unsub of unsubs) unsub()
+    }
+  }
+
+  /**
+   * Capture a screenshot of the current page
+   */
+  async screenshot(outputPath?: string, options: ScreenshotOptions = {}): Promise<Buffer> {
+    const format = options.format ?? 'png'
+    const result = await this.send('Page.captureScreenshot', {
+      format,
+      ...(format === 'jpeg' && options.quality !== undefined ? { quality: options.quality } : {}),
+      ...(options.fullPage ? { captureBeyondViewport: true } : {}),
+    })
+    const buffer = Buffer.from(result.data, 'base64')
+    if (outputPath) {
+      writeFileSync(resolve(outputPath), buffer)
+    }
+    return buffer
+  }
+
+  /**
+   * Wait politely for an interactive user session to be signed in (never bypasses auth/2FA)
+   */
+  async waitForAuth(options: WaitForAuthOptions): Promise<void> {
+    if (options.url) {
+      await this.goto(options.url, { waitUntil: 'load' })
+    }
+    if (await options.isAuthenticated()) {
+      return
+    }
+
+    const currentUrl = await this.url().catch(() => options.url ?? '')
+    await options.onAuthRequired?.(currentUrl)
+
+    const timeout = options.timeout ?? 5 * 60_000
+    const pollMs = options.pollMs ?? 1500
+    const startTime = Date.now()
+
+    while (Date.now() - startTime < timeout) {
+      await new Promise(r => setTimeout(r, pollMs))
+      if (await options.isAuthenticated().catch(() => false)) {
+        return
+      }
+    }
+
+    throw new Error('Timed out waiting for interactive sign-in to complete')
   }
 
   /**
@@ -483,42 +1252,59 @@ export class Browser {
   }
 
   /**
-   * Close browser
+   * Close browser (when attached via cdpUrl, disconnects cleanly without killing the user's browser)
    */
   async close(): Promise<void> {
-    // Clear pending messages
     for (const [id, pending] of this.pendingMessages) {
       pending.reject(new Error('Browser closed'))
       this.pendingMessages.delete(id)
     }
+    this.eventListeners.clear()
 
-    // Close WebSocket
     if (this.ws) {
-      try {
-        await this.send('Browser.close')
-      }
-      catch {
-        // Ignore close errors
+      if (!this.attached) {
+        try {
+          await this.send('Browser.close')
+        }
+        catch {
+          // Ignore close errors
+        }
       }
       this.ws.close()
       this.ws = null
     }
 
-    // Kill process
-    if (this.process) {
+    if (this.process && !this.attached) {
       this.process.kill()
       this.process = null
+    }
+
+    if (this.ephemeralProfileDir) {
+      try {
+        rmSync(this.ephemeralProfileDir, { recursive: true, force: true })
+      }
+      catch {
+        // Ignore cleanup errors
+      }
+      this.ephemeralProfileDir = null
     }
   }
 }
 
 /**
- * Create a browser scraper with automatic launch/close
+ * Create a browser controller with automatic launch (or attach via cdpUrl)
  */
 export async function createBrowser(options?: BrowserOptions): Promise<Browser> {
   const browser = new Browser(options)
   await browser.launch()
   return browser
+}
+
+/**
+ * Attach to an already-running Chrome/Chromium/Dia CDP debugging endpoint
+ */
+export async function connectBrowser(cdpUrl: string, options: Omit<BrowserOptions, 'cdpUrl'> = {}): Promise<Browser> {
+  return await createBrowser({ ...options, cdpUrl, headless: false })
 }
 
 /**
