@@ -15,9 +15,10 @@ const HTML = `<!doctype html>
 
     <label for="bundle-id">Bundle ID</label>
     <select id="bundle-id">
-      <option value="">Choose...</option>
-      <option value="com.stacksjs.vpn">com.stacksjs.vpn</option>
-      <option value="com.stacksjs.remote-desk">com.stacksjs.remote-desk</option>
+      <option value="" disabled selected>Choose...</option>
+      <option value="ext">Remote Desk Extension - com.stacksjs.remote-desk.ext</option>
+      <option value="main">Remote Desk - com.stacksjs.remote-desk</option>
+      <option value="vpn">VPN - com.stacksjs.vpn</option>
     </select>
 
     <div role="combobox" aria-label="Primary Language" id="lang-combo" tabindex="0">Select language</div>
@@ -162,7 +163,7 @@ describe('Browser interactive CDP automation', () => {
       // Click submit button inside open Shadow DOM and wait for redirect URL + text
       await browser.click({ role: 'button', text: 'Create App' })
       const nextUrl = await browser.waitForUrl(/\/apps\/6842707625/, { timeout: 10000 })
-      expect(nextUrl).toContain('com.stacksjs.remote-desk')
+      expect(nextUrl).toContain('bundle=main')
       await browser.waitForText('App 6842707625 Ready', { timeout: 10000 })
 
       // Verify attach via connectBrowser works and close() does not kill the host browser
@@ -209,8 +210,10 @@ describe('Browser interactive CDP automation', () => {
       await b1.close()
     }
 
-    // 3. Fresh isolated headless browser 2 restores storageState and is immediately authenticated
-    const b2 = await createBrowser({ headless: true, storageState: statePath, timeout: 15000 })
+    // 3. Fresh isolated headless browser 2 restores storageState (even alongside an invalid __Host- cookie) and is immediately authenticated
+    const rawState = JSON.parse(readFileSync(statePath, 'utf8'))
+    rawState.cookies.unshift({ name: '__Host-BAD', value: 'x', domain: 'invalid.local', path: '/not-root', secure: false })
+    const b2 = await createBrowser({ headless: true, storageState: rawState, timeout: 15000 })
     try {
       await b2.waitForAuth({
         url: `${baseUrl}/auth-check`,

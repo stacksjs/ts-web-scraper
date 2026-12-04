@@ -819,12 +819,24 @@ export class Browser {
       await new Promise(r => setTimeout(r, options.delay))
     }
 
-    const result = await this.send('Runtime.evaluate', {
-      expression: 'document.documentElement.outerHTML',
-      returnByValue: true,
-    })
+    // Safely read rendered HTML, retrying briefly if an SPA redirect destroys the execution context
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const result = await this.send('Runtime.evaluate', {
+          expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
+          returnByValue: true,
+        })
+        if (!result.exceptionDetails && typeof result.result?.value === 'string') {
+          return result.result.value
+        }
+      }
+      catch {
+        // Execution context may be mid-navigation; retry shortly
+      }
+      await new Promise(r => setTimeout(r, 250))
+    }
 
-    return result.result.value
+    return ''
   }
 
   /**
@@ -1054,11 +1066,12 @@ export class Browser {
         const el = window.__tsWebScraperLastElement;
         if (!el || el.tagName !== 'SELECT') return false;
         const wanted = ${JSON.stringify(valueOrLabel)}.trim().toLowerCase();
-        const opt = Array.from(el.options).find((o) =>
-          o.value.toLowerCase() === wanted
-          || (o.textContent || '').trim().toLowerCase() === wanted
-          || (o.textContent || '').trim().toLowerCase().includes(wanted)
-        );
+        const opts = Array.from(el.options).filter((o) => !o.disabled);
+        const norm = (o) => (o.textContent || '').trim().toLowerCase();
+        const opt = opts.find((o) => o.value.toLowerCase() === wanted)
+          || opts.find((o) => norm(o) === wanted)
+          || opts.find((o) => norm(o).endsWith(' - ' + wanted) || norm(o).endsWith(' ' + wanted))
+          || opts.find((o) => norm(o).includes(wanted));
         if (!opt) return false;
         el.value = opt.value;
         el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1205,28 +1218,33 @@ export class Browser {
    * (optionally saved to disk with 0600 permissions) for headless reuse locally or in CI.
    */
   async exportStorageState(outputPath?: string): Promise<StorageState> {
-    let rawCookies: any[] = []
-    try {
-      const res = await this.send('Network.getAllCookies')
-      rawCookies = res.cookies ?? []
-    }
-    catch {
-      const res = await this.send('Storage.getCookies').catch(() => ({ cookies: [] }))
-      rawCookies = res.cookies ?? []
+    // Collect cookies across the entire browser context (Storage.getCookies covers
+    // cross-domain SSO cookies like .apple.com and .google.com; merge with Network.getAllCookies).
+    const cookieMap = new Map<string, any>()
+    for (const method of ['Storage.getCookies', 'Network.getAllCookies']) {
+      try {
+        const res = await this.send(method)
+        for (const c of (res.cookies ?? [])) {
+          if (c && typeof c.name === 'string' && typeof c.domain === 'string') {
+            cookieMap.set(`${c.domain}|${c.path || '/'}|${c.name}`, c)
+          }
+        }
+      }
+      catch {
+        // Fallback to the other CDP domain
+      }
     }
 
-    const cookies: StorageStateCookie[] = rawCookies
-      .filter((c: any) => c && typeof c.name === 'string' && typeof c.domain === 'string')
-      .map((c: any) => ({
-        name: c.name,
-        value: String(c.value ?? ''),
-        domain: c.domain,
-        path: c.path || '/',
-        ...(typeof c.expires === 'number' && c.expires > 0 ? { expires: c.expires } : {}),
-        ...(typeof c.httpOnly === 'boolean' ? { httpOnly: c.httpOnly } : {}),
-        ...(typeof c.secure === 'boolean' ? { secure: c.secure } : {}),
-        ...(c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None' ? { sameSite: c.sameSite } : {}),
-      }))
+    const cookies: StorageStateCookie[] = Array.from(cookieMap.values()).map((c: any) => ({
+      name: c.name,
+      value: String(c.value ?? ''),
+      domain: c.domain,
+      path: c.path || '/',
+      ...(typeof c.expires === 'number' && c.expires > 0 ? { expires: c.expires } : {}),
+      ...(typeof c.httpOnly === 'boolean' ? { httpOnly: c.httpOnly } : {}),
+      ...(typeof c.secure === 'boolean' ? { secure: c.secure } : {}),
+      ...(c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None' ? { sameSite: c.sameSite } : {}),
+    }))
 
     const origins: StorageStateOrigin[] = []
     const currentStorage = await this.evaluate<{ origin: string, items: Record<string, string> }>(`(() => {
@@ -1286,8 +1304,25 @@ export class Browser {
         ...(c.sameSite ? { sameSite: c.sameSite } : {}),
       }))
 
-    if (validCookies.length > 0) {
-      await this.send('Network.setCookies', { cookies: validCookies })
+    // Restore cookies individually via Network.setCookie so a single incompatible
+    // cookie (e.g. __Host- prefix constraints) never aborts the entire session.
+    for (const c of validCookies) {
+      const isHostPrefix = c.name.startsWith('__Host-')
+      const isSecurePrefix = c.name.startsWith('__Secure-')
+      const host = c.domain.replace(/^\./, '')
+      const scheme = (c.secure || isHostPrefix || isSecurePrefix) ? 'https' : 'http'
+      const params: Record<string, any> = {
+        name: c.name,
+        value: c.value,
+        url: `${scheme}://${host}${c.path || '/'}`,
+        path: isHostPrefix ? '/' : (c.path || '/'),
+        ...(isHostPrefix ? {} : { domain: c.domain }),
+        ...(c.expires && c.expires > 0 ? { expires: c.expires } : {}),
+        ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+        secure: isHostPrefix || isSecurePrefix ? true : Boolean(c.secure),
+        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+      }
+      await this.send('Network.setCookie', params).catch(() => {})
     }
 
     if (state.origins?.length) {
