@@ -92,6 +92,25 @@ beforeAll(() => {
     port: 0,
     fetch(req) {
       const url = new URL(req.url)
+      if (url.pathname === '/auth-check') {
+        const cookie = req.headers.get('cookie') || ''
+        if (!cookie.includes('session=valid-token')) {
+          return new Response('<!doctype html><html><body><h1>Sign In Required</h1></body></html>', {
+            headers: { 'Content-Type': 'text/html' },
+          })
+        }
+        return new Response('<!doctype html><html><body><h1>Authenticated Dashboard</h1><div id="ls"></div><script>document.getElementById("ls").textContent = localStorage.getItem("user") || "";</script></body></html>', {
+          headers: { 'Content-Type': 'text/html' },
+        })
+      }
+      if (url.pathname === '/login') {
+        return new Response('<!doctype html><html><body><h1>Logged In</h1><script>localStorage.setItem("user", "chris@stacksjs.com");</script></body></html>', {
+          headers: {
+            'Content-Type': 'text/html',
+            'Set-Cookie': 'session=valid-token; Path=/; HttpOnly',
+          },
+        })
+      }
       if (url.pathname.startsWith('/apps/')) {
         const id = url.pathname.split('/')[2]
         return new Response(`<!doctype html><html><body><h1>App ${id} Ready</h1><p>${url.searchParams.get('name')} (${url.searchParams.get('bundle')})</p></body></html>`, {
@@ -158,6 +177,49 @@ describe('Browser interactive CDP automation', () => {
     }
     finally {
       await browser.close()
+    }
+  }, 30000)
+
+  it('exports storageState (cookies + localStorage) and reuses it in a fresh headless browser, failing fast when unauthenticated', async () => {
+    const statePath = join(tempDir, 'session-state.json')
+
+    // 1. Fresh headless browser without storageState fails fast on waitForAuth
+    const unauthed = await createBrowser({ headless: true, timeout: 15000 })
+    try {
+      await expect(unauthed.waitForAuth({
+        url: `${baseUrl}/auth-check`,
+        isAuthenticated: async () => await unauthed.isVisible({ text: 'Authenticated Dashboard' }),
+        failFastMessage: 'Needs interactive login',
+      })).rejects.toThrow('Needs interactive login')
+    }
+    finally {
+      await unauthed.close()
+    }
+
+    // 2. Authenticate in browser 1 and export storageState
+    const b1 = await createBrowser({ headless: true, timeout: 15000 })
+    try {
+      await b1.goto(`${baseUrl}/login`)
+      const state = await b1.exportStorageState(statePath)
+      expect(state.cookies.some(c => c.name === 'session' && c.value === 'valid-token')).toBe(true)
+      expect(state.origins.some(o => o.localStorage.user === 'chris@stacksjs.com')).toBe(true)
+      expect(existsSync(statePath)).toBe(true)
+    }
+    finally {
+      await b1.close()
+    }
+
+    // 3. Fresh isolated headless browser 2 restores storageState and is immediately authenticated
+    const b2 = await createBrowser({ headless: true, storageState: statePath, timeout: 15000 })
+    try {
+      await b2.waitForAuth({
+        url: `${baseUrl}/auth-check`,
+        isAuthenticated: async () => await b2.isVisible({ text: 'Authenticated Dashboard' }),
+      })
+      expect(await b2.text('#ls')).toBe('chris@stacksjs.com')
+    }
+    finally {
+      await b2.close()
     }
   }, 30000)
 })

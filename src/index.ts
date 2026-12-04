@@ -56,6 +56,9 @@ export type {
   FillOptions,
   PageOptions,
   ScreenshotOptions,
+  StorageState,
+  StorageStateCookie,
+  StorageStateOrigin,
   WaitForAuthOptions,
 } from './browser'
 

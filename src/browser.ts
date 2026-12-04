@@ -6,10 +6,31 @@
  */
 
 import type { Document } from './web-scraper'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { parseHTML } from './web-scraper'
+
+export interface StorageStateCookie {
+  name: string
+  value: string
+  domain: string
+  path?: string
+  expires?: number
+  httpOnly?: boolean
+  secure?: boolean
+  sameSite?: 'Strict' | 'Lax' | 'None'
+}
+
+export interface StorageStateOrigin {
+  origin: string
+  localStorage: Record<string, string>
+}
+
+export interface StorageState {
+  cookies: StorageStateCookie[]
+  origins: StorageStateOrigin[]
+}
 
 export interface BrowserOptions {
   /** Path to Chrome/Chromium/Dia executable */
@@ -34,6 +55,8 @@ export interface BrowserOptions {
   targetUrlIncludes?: string
   /** Directory where browser downloads (including blob: downloads) are saved automatically */
   downloadDir?: string
+  /** Pre-authenticated storage state (path to JSON file, JSON string, or StorageState object) for headless reuse */
+  storageState?: string | StorageState
 }
 
 export interface PageOptions {
@@ -114,6 +137,10 @@ export interface WaitForAuthOptions {
   pollMs?: number
   /** Invoked once if the user needs to sign in manually in the browser window */
   onAuthRequired?: (currentUrl: string) => void | Promise<void>
+  /** Immediately throw if not authenticated instead of waiting for manual login (default: true when headless) */
+  failFast?: boolean
+  /** Custom error message used when failFast triggers */
+  failFastMessage?: string
 }
 
 export interface CDPTarget {
@@ -586,6 +613,10 @@ export class Browser {
 
     if (this.downloadDir) {
       await this.setDownloadDirectory(this.downloadDir)
+    }
+
+    if (this.options.storageState) {
+      await this.importStorageState(this.options.storageState)
     }
   }
 
@@ -1170,7 +1201,116 @@ export class Browser {
   }
 
   /**
-   * Wait politely for an interactive user session to be signed in (never bypasses auth/2FA)
+   * Export browser cookies and current-origin localStorage to a portable StorageState
+   * (optionally saved to disk with 0600 permissions) for headless reuse locally or in CI.
+   */
+  async exportStorageState(outputPath?: string): Promise<StorageState> {
+    let rawCookies: any[] = []
+    try {
+      const res = await this.send('Network.getAllCookies')
+      rawCookies = res.cookies ?? []
+    }
+    catch {
+      const res = await this.send('Storage.getCookies').catch(() => ({ cookies: [] }))
+      rawCookies = res.cookies ?? []
+    }
+
+    const cookies: StorageStateCookie[] = rawCookies
+      .filter((c: any) => c && typeof c.name === 'string' && typeof c.domain === 'string')
+      .map((c: any) => ({
+        name: c.name,
+        value: String(c.value ?? ''),
+        domain: c.domain,
+        path: c.path || '/',
+        ...(typeof c.expires === 'number' && c.expires > 0 ? { expires: c.expires } : {}),
+        ...(typeof c.httpOnly === 'boolean' ? { httpOnly: c.httpOnly } : {}),
+        ...(typeof c.secure === 'boolean' ? { secure: c.secure } : {}),
+        ...(c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None' ? { sameSite: c.sameSite } : {}),
+      }))
+
+    const origins: StorageStateOrigin[] = []
+    const currentStorage = await this.evaluate<{ origin: string, items: Record<string, string> }>(`(() => {
+      try {
+        if (!window.location.origin || window.location.origin === 'null') return { origin: '', items: {} };
+        const items = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k !== null) items[k] = localStorage.getItem(k) ?? '';
+        }
+        return { origin: window.location.origin, items };
+      } catch {
+        return { origin: '', items: {} };
+      }
+    })()`).catch(() => ({ origin: '', items: {} }))
+
+    if (currentStorage.origin && Object.keys(currentStorage.items).length > 0) {
+      origins.push({ origin: currentStorage.origin, localStorage: currentStorage.items })
+    }
+
+    const state: StorageState = { cookies, origins }
+    if (outputPath) {
+      const dest = resolve(outputPath)
+      mkdirSync(dirname(dest), { recursive: true })
+      writeFileSync(dest, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(dest, 0o600)
+    }
+    return state
+  }
+
+  /**
+   * Restore cookies and per-origin localStorage into the current browser session
+   * (enables fully headless automation without re-authenticating).
+   */
+  async importStorageState(stateOrPath: string | StorageState): Promise<void> {
+    let state: StorageState
+    if (typeof stateOrPath === 'string') {
+      const trimmed = stateOrPath.trim()
+      const raw = trimmed.startsWith('{') ? trimmed : readFileSync(resolve(trimmed), 'utf8')
+      state = JSON.parse(raw) as StorageState
+    }
+    else {
+      state = stateOrPath
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const validCookies = (state.cookies ?? [])
+      .filter(c => c.name && c.domain && (!c.expires || c.expires <= 0 || c.expires > nowSec))
+      .map(c => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || '/',
+        ...(c.expires && c.expires > 0 ? { expires: c.expires } : {}),
+        ...(c.httpOnly !== undefined ? { httpOnly: c.httpOnly } : {}),
+        ...(c.secure !== undefined ? { secure: c.secure } : {}),
+        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+      }))
+
+    if (validCookies.length > 0) {
+      await this.send('Network.setCookies', { cookies: validCookies })
+    }
+
+    if (state.origins?.length) {
+      const serialized = JSON.stringify(state.origins)
+      await this.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          try {
+            const entries = ${serialized};
+            const match = entries.find((e) => e.origin === window.location.origin);
+            if (!match || !match.localStorage) return;
+            for (const [k, v] of Object.entries(match.localStorage)) {
+              try { localStorage.setItem(k, String(v)); } catch {}
+            }
+          } catch {}
+        })();`,
+      })
+    }
+  }
+
+  /**
+   * Wait politely for an interactive user session to be signed in (never bypasses auth/2FA).
+   * In headless mode (or when failFast: true), fails immediately with an actionable message
+   * instead of blocking for manual login.
    */
   async waitForAuth(options: WaitForAuthOptions): Promise<void> {
     if (options.url) {
@@ -1181,6 +1321,11 @@ export class Browser {
     }
 
     const currentUrl = await this.url().catch(() => options.url ?? '')
+    const shouldFailFast = options.failFast ?? this.options.headless
+    if (shouldFailFast) {
+      throw new Error(options.failFastMessage || `Session is not authenticated in headless mode (at ${currentUrl}). Sign in interactively once or pass a fresh storageState.`)
+    }
+
     await options.onAuthRequired?.(currentUrl)
 
     const timeout = options.timeout ?? 5 * 60_000
